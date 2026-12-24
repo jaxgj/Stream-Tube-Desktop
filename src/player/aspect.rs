@@ -163,10 +163,23 @@ pub fn detect_bars(data: &[u8], w: u32, h: u32) -> Option<(f32, f32)> {
     if w < 16 || h < 16 || data.len() < (w as usize * h as usize * 4) {
         return None;
     }
-    let dark = |x: u32, y: u32| {
+    detect_bars_by(w, h, |x, y| {
         let i = (y as usize * w as usize + x as usize) * 4;
-        data[i] <= DARK && data[i + 1] <= DARK && data[i + 2] <= DARK
-    };
+        is_dark([data[i], data[i + 1], data[i + 2]])
+    })
+}
+
+/// Whether a pixel (any channel order) is dark enough to be part of a black bar.
+pub fn is_dark(px: [u8; 3]) -> bool {
+    px.iter().all(|&c| c <= DARK)
+}
+
+/// [`detect_bars`] for any `w`x`h` picture, `dark(x, y)` telling whether a pixel
+/// counts as black. Used for frames that aren't BGRA bytes (macOS's GPU path).
+pub fn detect_bars_by(w: u32, h: u32, dark: impl Fn(u32, u32) -> bool) -> Option<(f32, f32)> {
+    if w < 16 || h < 16 {
+        return None;
+    }
     // a line is a bar when nearly all of it is black (a channel logo can sit in a bar)
     let row_dark = |y: u32| (0..SAMPLES).filter(|&i| dark((w - 1) * i / (SAMPLES - 1), y)).count() as u32 >= SAMPLES - 2;
     let col_dark = |x: u32| (0..SAMPLES).filter(|&i| dark(x, (h - 1) * i / (SAMPLES - 1))).count() as u32 >= SAMPLES - 2;

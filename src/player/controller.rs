@@ -24,6 +24,33 @@ impl FrameProgress {
     }
 }
 
+/// The picture on screen: BGRA bytes GPUI uploads as a texture (software path), or
+/// on macOS's GL path an IOSurface-backed pixel buffer GPUI's `surface()` samples
+/// directly, without the CPU touching pixels.
+#[derive(Clone)]
+pub enum VideoImage {
+    Image(Arc<RenderImage>),
+    #[cfg(target_os = "macos")]
+    Surface(super::mpv::gl_macos::SurfaceFrame),
+}
+
+impl VideoImage {
+    /// The frame's size in pixels, for laying it out by the aspect mode.
+    pub fn size(&self) -> (f32, f32) {
+        match self {
+            VideoImage::Image(f) => {
+                let d = f.size(0);
+                (i32::from(d.width) as f32, i32::from(d.height) as f32)
+            }
+            #[cfg(target_os = "macos")]
+            VideoImage::Surface(s) => {
+                let (w, h) = s.size();
+                (w as f32, h as f32)
+            }
+        }
+    }
+}
+
 pub enum PlayerEvent {
     Ended,
     Loaded,
@@ -166,7 +193,7 @@ pub struct Player {
     /// counts feedback shown, so each one starts its animation afresh
     feedback_serial: u64,
     pub eof: bool,
-    pub frame: Option<Arc<RenderImage>>,
+    pub frame: Option<VideoImage>,
     old_frames: Vec<Arc<RenderImage>>,
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
@@ -608,7 +635,9 @@ impl Player {
             let keep_last = self.foreground && self.window_hidden && !self.audio_only;
             if !keep_last {
                 if let Some(frame) = self.frame.take() {
-                    cx.drop_image(frame, None);
+                    if let VideoImage::Image(img) = frame {
+                        cx.drop_image(img, None);
+                    }
                 }
             }
             for frame in self.old_frames.drain(..) {
@@ -634,7 +663,10 @@ impl Player {
         let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
         let vol = format!("{}", s.volume.round());
         let ua = crate::api::http::BROWSER_UA;
-        let hw = store::hwdec_value(&s.hwdec);
+        // macOS with hardware decoding: GPU decode -> GPU render -> GPUI surface, no
+        // pixel copies (STREAMTUBE_NO_GL=1 forces the software path, e.g. to compare)
+        let use_gl = cfg!(target_os = "macos") && s.hwdec != "no" && std::env::var_os("STREAMTUBE_NO_GL").is_none();
+        let hw = if use_gl { "videotoolbox" } else { store::hwdec_value(&s.hwdec) };
         let opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
             ("vid", if self.video_visible() { "auto" } else { "no" }),
@@ -705,9 +737,37 @@ impl Player {
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        });
+        let sink = |tx: futures::channel::mpsc::UnboundedSender<MpvEvent>| {
+            move |ev: MpvEvent| {
+                let _ = tx.unbounded_send(ev);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let gl_player = if use_gl {
+            // gpu-dumb-mode: one shader pass straight to the target; mpv's full GL
+            // pipeline costs about 1 ms more CPU a frame through Apple's GL driver
+            let mut gl_opts: Vec<(&str, &str)> = refs.iter().filter(|(k, _)| *k != "hwdec").copied().collect();
+            gl_opts.push(("hwdec", "videotoolbox"));
+            gl_opts.push(("gpu-dumb-mode", "yes"));
+            match Mpv::new_gl(&gl_opts, sink(tx.clone())) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("[player] GPU video path unavailable ({e}), using the software path");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let gl_player: Option<Arc<Mpv>> = {
+            let _ = use_gl;
+            None
+        };
+        let created = match gl_player {
+            Some(m) => Ok(m),
+            None => Mpv::new(&refs, sink(tx)),
+        };
         if crate::perf::on() {
             eprintln!("[mpv] engine created in {:?}", t_init.elapsed());
         }
@@ -798,7 +858,32 @@ impl Player {
                         // Each change re-renders the whole watch page around the glow: follow
                         // the picture's colours about once a second, and only clear changes
                         let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
-                        if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
+                        let ambient_now = ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode;
+                        let find_bars = self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto";
+                        #[cfg(target_os = "macos")]
+                        if let Some(s) = f.surface {
+                            // GL path: GPUI draws the pixel buffer itself; the ambient colour
+                            // and the black bars are read straight from the IOSurface
+                            if ambient_now {
+                                if let Some(c) = s.sample_grid(16, 12).and_then(|px| average_rgb(&px)) {
+                                    let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
+                                    if changed {
+                                        self.ambient_at = std::time::Instant::now();
+                                        self.ambient = Some(c);
+                                        cx.emit(PlayerEvent::Ambient);
+                                    }
+                                }
+                            }
+                            if find_bars {
+                                self.auto_crop.feed(s.detect_bars());
+                            }
+                            if let Some(VideoImage::Image(old)) = self.frame.replace(VideoImage::Surface(s)) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if ambient_now {
                             if let Some(c) = average_color(&f.data, f.width, f.height) {
                                 let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
                                 if changed {
@@ -809,12 +894,12 @@ impl Player {
                             }
                         }
                         // a few looks a second are enough to follow the bars
-                        if self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto" {
+                        if find_bars {
                             self.auto_crop.feed(super::aspect::detect_bars(&f.data, f.width, f.height));
                         }
                         if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
                             let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
-                            if let Some(old) = self.frame.replace(img) {
+                            if let Some(VideoImage::Image(old)) = self.frame.replace(VideoImage::Image(img)) {
                                 self.old_frames.push(old);
                             }
                             // drop textures of frames that are no longer displayed
@@ -1442,7 +1527,9 @@ impl Player {
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
         if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
+            if let VideoImage::Image(img) = old {
+                cx.drop_image(img, None);
+            }
         }
         let _ = mpv.command(&["stop"]);
         self.apply_ab_loop();
@@ -1860,7 +1947,12 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", store::hwdec_value(&s.hwdec));
+            let hw = if cfg!(target_os = "macos") && m.gl_renderer().is_some() && s.hwdec != "no" {
+                "videotoolbox"
+            } else {
+                store::hwdec_value(&s.hwdec)
+            };
+            m.set("hwdec", hw);
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
@@ -1991,7 +2083,9 @@ impl Player {
         self.audio_only = on;
         store::update_settings(|s| s.audio_only = on);
         if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
+            if let VideoImage::Image(img) = old {
+                cx.drop_image(img, None);
+            }
         }
         let t = self.time;
         self.load_current(Some(t), true, cx);
@@ -2675,7 +2769,9 @@ impl Player {
         self.played_before.clear();
         self.reset_queue();
         if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
+            if let VideoImage::Image(img) = old {
+                cx.drop_image(img, None);
+            }
         }
         self.sync_idle(cx);
         cx.notify();
@@ -2718,6 +2814,23 @@ impl<F: FnMut()> Drop for Guard<F> {
 }
 fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
     Guard(f)
+}
+
+/// Average colour of RGB samples from a sparse grid, slightly brightened so dark
+/// scenes still give a visible glow (used by the macOS GPU video path).
+#[cfg(target_os = "macos")]
+fn average_rgb(px: &[[u8; 3]]) -> Option<Rgba> {
+    if px.is_empty() {
+        return None;
+    }
+    let mut sum = [0u64; 3];
+    for p in px {
+        for c in 0..3 {
+            sum[c] += p[c] as u64;
+        }
+    }
+    let f = |v: u64| ((v as f32 / px.len() as f32) / 255.0 * 1.25).min(1.0);
+    Some(Rgba { r: f(sum[0]), g: f(sum[1]), b: f(sum[2]), a: 1.0 })
 }
 
 /// Average colour of a BGRA frame from a sparse sample grid, slightly brightened

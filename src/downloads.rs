@@ -907,16 +907,32 @@ static FFMPEG_FETCHING: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Vec<(VideoItem, Option<String>)>> = Mutex::new(Vec::new());
 
 /// yt-dlp's FFmpeg builds: (repository, release, file). The Linux one is static,
-/// so it runs on any distribution.
-const FFMPEG_ASSET: (&str, &str, &str) = (
-    "yt-dlp/FFmpeg-Builds",
-    "tags/latest",
-    if cfg!(windows) { "ffmpeg-master-latest-win64-gpl-shared.zip" } else { "ffmpeg-master-latest-linux64-gpl.tar.xz" },
-);
+/// so it runs on any distribution. macOS has no FFmpeg build here: Homebrew's.
+const FFMPEG_ASSET: Option<(&str, &str, &str)> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some((
+        "yt-dlp/FFmpeg-Builds",
+        "tags/latest",
+        if cfg!(windows) { "ffmpeg-master-latest-win64-gpl-shared.zip" } else { "ffmpeg-master-latest-linux64-gpl.tar.xz" },
+    ))
+};
 
 /// Download sizes shown on the buttons that fetch the tools.
 pub const FFMPEG_SIZE: &str = if cfg!(windows) { "91 MB" } else { "158 MB" };
 pub const YTDLP_SIZE: &str = if cfg!(windows) { "24 MB" } else { "41 MB" };
+pub const GET_FFMPEG_HELP: &str = if cfg!(target_os = "macos") {
+    "Videos above 360p need FFmpeg. Run brew install ffmpeg, then restart Stream Tube."
+} else {
+    "Videos above 360p need FFmpeg to join video and audio"
+};
+pub const GET_YTDLP: &str = if cfg!(target_os = "macos") {
+    "Get yt-dlp"
+} else if cfg!(windows) {
+    "Get yt-dlp (24 MB)"
+} else {
+    "Get yt-dlp (41 MB)"
+};
 
 /// Downloads a file from a GitHub release into `dest`, and keeps it only if it
 /// matches the SHA-256 GitHub lists for it. `release` is "latest" or "tags/<tag>".
@@ -1028,6 +1044,10 @@ pub fn ffmpeg_path() -> Option<String> {
 
 /// Downloads FFmpeg into the data folder, then starts the downloads waiting for it.
 pub fn fetch_ffmpeg(cx: &mut App) {
+    let Some(asset) = FFMPEG_ASSET else {
+        toast(cx, translate(GET_FFMPEG_HELP));
+        return;
+    };
     if FFMPEG_FETCHING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1035,13 +1055,13 @@ pub fn fetch_ffmpeg(cx: &mut App) {
     toast(cx, translate("Downloading FFmpeg…"));
     repaint_while(&FFMPEG_FETCHING, cx);
     cx.spawn(async move |cx| {
-        let res = crate::ui::blocking(|| -> anyhow::Result<()> {
+        let res = crate::ui::blocking(move || -> anyhow::Result<()> {
             let dir = ffmpeg_dir();
             let tmp = store::data_dir().join("ffmpeg-download");
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp)?;
-            let archive = tmp.join(FFMPEG_ASSET.2);
-            download_github_asset_progress(FFMPEG_ASSET, &archive, Some(&FFMPEG_PCT))?;
+            let archive = tmp.join(asset.2);
+            download_github_asset_progress(asset, &archive, Some(&FFMPEG_PCT))?;
             FFMPEG_PCT.store(UNPACKING, Ordering::SeqCst);
             // Windows 10+ ships bsdtar, which reads zip files; GNU tar unpacks .tar.xz
             let mut c = Command::new("tar");
@@ -1099,7 +1119,7 @@ pub fn fetch_ffmpeg(cx: &mut App) {
 
 static YTDLP_FETCHING: AtomicBool = AtomicBool::new(false);
 
-const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp_linux" });
+const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else if cfg!(target_os = "macos") { "yt-dlp_macos" } else { "yt-dlp_linux" });
 
 /// Downloads yt-dlp into the data folder, then starts the downloads waiting for it.
 pub fn fetch_ytdlp(cx: &mut App) {

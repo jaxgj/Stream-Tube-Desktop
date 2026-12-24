@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
+use super::controller::{KeyboardFeedback, Player, VideoImage, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
 use crate::api::services;
@@ -699,8 +699,7 @@ impl Render for PlayerView {
                         // the frame, cropped / zoomed for the aspect mode; what falls
                         // outside the player is clipped by paint_image
                         if let Some(f) = picture {
-                            let dims = f.size(0);
-                            let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
+                            let fsize = f.size();
                             let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
                             let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
                             let (x, y, w, h) = layout;
@@ -735,7 +734,17 @@ impl Render for PlayerView {
                                 )
                             };
                             let clip = snap(clip.intersect(&picture_area));
-                            let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            match f {
+                                VideoImage::Image(f) => {
+                                    let _ = window.paint_image(clip, image, corners, f, 0, false);
+                                }
+                                // GL path: the IOSurface goes straight to GPUI's Metal renderer,
+                                // clipped to the player like paint_image does (without rounded corners)
+                                #[cfg(target_os = "macos")]
+                                VideoImage::Surface(s) => {
+                                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| window.paint_surface(image, s.0));
+                                }
+                            }
                             for color in picture_layers {
                                 window.paint_quad(fill(clip, color).corner_radii(corners));
                             }
@@ -1263,8 +1272,8 @@ impl PlayerView {
         let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
         let (fsize, trim) = {
             let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
+            let dims = pl.frame.as_ref().map(|f| f.size());
+            (dims.unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
         let layout = aspect::layout((aw, ah), fsize, region, fit);
@@ -1398,8 +1407,8 @@ impl PlayerView {
         let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
         let (fsize, trim) = {
             let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
+            let dims = pl.frame.as_ref().map(|f| f.size());
+            (dims.unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
         let layout = aspect::layout((aw, ah), fsize, region, fit);

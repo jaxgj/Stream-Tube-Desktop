@@ -404,6 +404,28 @@ fn default_browser_exe() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+#[cfg(target_os = "macos")]
+fn find_macos_browser(applications: &std::path::Path, user_applications: Option<&std::path::Path>) -> Option<(String, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let browsers = [
+        ("Google Chrome", "Google Chrome"),
+        ("Microsoft Edge", "Microsoft Edge"),
+        ("Brave", "Brave Browser"),
+        ("Chromium", "Chromium"),
+        ("Vivaldi", "Vivaldi"),
+    ];
+    browsers.into_iter().find_map(|(name, bundle)| {
+        [Some(applications), user_applications].into_iter().flatten().find_map(|directory| {
+            let executable = directory.join(format!("{bundle}.app")).join("Contents/MacOS").join(bundle);
+            executable
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .then(|| (name.to_string(), executable))
+        })
+    })
+}
+
 /// Chromium-based browsers the sign-in can use, preferring the system default when supported.
 fn find_browser() -> Option<(String, PathBuf)> {
     #[cfg(windows)]
@@ -432,6 +454,13 @@ fn find_browser() -> Option<(String, PathBuf)> {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let user_applications = dirs::home_dir().map(|home| home.join("Applications"));
+            if let Some(browser) = find_macos_browser(std::path::Path::new("/Applications"), user_applications.as_deref()) {
+                return Some(browser);
+            }
+        }
         let path = std::env::var_os("PATH")?;
         let find_in_path = |bin: &str| {
             std::env::split_paths(&path).map(|dir| dir.join(bin)).find(|p| p.is_file())

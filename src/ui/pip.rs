@@ -155,7 +155,8 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         is_resizable: true,
         is_minimizable: false,
         // opened automatically, the app the user switched to keeps the focus
-        focus: take_focus,
+        // Keep the main window active when ordering the Mac panel onscreen.
+        focus: take_focus && !cfg!(target_os = "macos"),
         window_min_size: Some(MIN_SIZE),
         // never the active window on macOS (see focus), which GPUI otherwise limits to ~30 fps
         inactive_frame_interval: None,
@@ -164,6 +165,11 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         ..Default::default()
     };
     let res = gpui_kit::open_window(opts, cx, |window, cx| {
+        #[cfg(target_os = "macos")]
+        {
+            window.set_window_title("Picture in Picture");
+            crate::macos::configure_pip_window(window);
+        }
         let pl = active.clone();
         let view = cx.new(|cx| {
             let mut v = PlayerView::new(pl.clone(), false, cx);
@@ -250,8 +256,9 @@ pub(crate) fn begin_window_move(window: &Window) {
             }
         }
     }
-    #[cfg(not(windows))]
+                        #[cfg(not(windows))]
     window.start_window_move();
+
 }
 
 /// The PiP window was closed some other way (e.g. Alt+F4): forget it so the
@@ -388,13 +395,17 @@ impl Render for PipView {
                         linear_color_stop(hsla(0., 0., 0., 0.), 1.),
                     ))
                     .child(div().pl_1().child(crate::player::view::expand_button(self.player.clone())))
-                    .child(
-                        div()
-                            .id("pip-drag")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .child({
+                        let drag = div().id("pip-drag").flex_1().h_full();
+                        #[cfg(target_os = "macos")]
+                        let drag = drag.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_move();
+                        });
+                        #[cfg(not(target_os = "macos"))]
+                        let drag = drag.window_control_area(WindowControlArea::Drag);
+                        drag
+                    })
                     .child(
                         div()
                             .id("pip-close")

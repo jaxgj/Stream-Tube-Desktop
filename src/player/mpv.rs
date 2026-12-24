@@ -1,6 +1,10 @@
-//! Minimal dynamic binding to libmpv (client API + software render API).
-//! libmpv-2.dll is loaded at runtime so no import library is required.
+//! Minimal dynamic binding to libmpv (client API + software render API, and on
+//! macOS the OpenGL render API for the GPU video path in `gl_macos`).
+//! The platform's libmpv is loaded at runtime.
 #![allow(non_camel_case_types)]
+#[cfg(target_os = "macos")]
+#[path = "gl_macos.rs"]
+pub mod gl_macos;
 use anyhow::{Result, anyhow};
 use libloading::Library;
 use parking_lot::{Condvar, Mutex};
@@ -115,6 +119,12 @@ const EV_PROPERTY_CHANGE: c_int = 22;
 const EV_PLAYBACK_RESTART: c_int = 21;
 
 const RP_API_TYPE: c_int = 1;
+#[cfg(target_os = "macos")]
+const RP_OPENGL_INIT_PARAMS: c_int = 2;
+#[cfg(target_os = "macos")]
+const RP_OPENGL_FBO: c_int = 3;
+#[cfg(target_os = "macos")]
+const RP_FLIP_Y: c_int = 4;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const RP_SW_SIZE: c_int = 17;
@@ -131,6 +141,22 @@ const FRAME_REPEAT: u64 = 4;
 struct RenderFrameInfo {
     flags: u64,
     target_time: i64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct mpv_opengl_init_params {
+    get_proc_address: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct mpv_opengl_fbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
 }
 
 struct Fns {
@@ -155,6 +181,9 @@ struct Fns {
     rc_free: unsafe extern "C" fn(*mut mpv_render_context),
     client_api_version: unsafe extern "C" fn() -> c_ulong,
 }
+
+pub const MACOS_LIBMPV_INSTALL_HINT: &str =
+    "Install libmpv with brew install mpv, then restart Stream Tube";
 
 #[cfg(windows)]
 const LIBRARY_NAMES: &[&str] = &["libmpv-2.dll", "mpv-2.dll"];
@@ -209,7 +238,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
         unsafe {
             preload_vulkan_loader();
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_path_buf()));
@@ -224,6 +253,15 @@ fn lib() -> Result<&'static (Library, Fns)> {
         }
         #[cfg(windows)]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(d) = &exe_dir {
+                candidates.push(d.join("../Frameworks/libmpv.2.dylib"));
+            }
+            let brew = crate::macos::homebrew_prefix();
+            candidates.push(brew.join("opt/mpv/lib/libmpv.2.dylib"));
+            candidates.push(brew.join("lib/libmpv.2.dylib"));
+        }
         #[cfg(not(target_os = "linux"))]
         candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
         open_library(candidates)
@@ -287,6 +325,10 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
         #[cfg(windows)]
         if first_real_err.is_none() {
             return Err(MISSING_WINDOWS_MPV.into());
+        }
+        #[cfg(target_os = "macos")]
+        if first_real_err.is_none() {
+            return Err(MACOS_LIBMPV_INSTALL_HINT.into());
         }
         Err(first_real_err.unwrap_or(last_err))
     }
@@ -468,8 +510,12 @@ unsafe impl Send for RenderCtx {}
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
+    /// BGRA pixels; empty on the GL path
     pub data: Vec<u8>,
     pub picture_serial: u64,
+    /// GL path: the frame as an IOSurface-backed 420f pixel buffer for GPUI's `surface()`
+    #[cfg(target_os = "macos")]
+    pub surface: Option<gl_macos::SurfaceFrame>,
 }
 
 struct RenderShared {
@@ -486,6 +532,8 @@ pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// GL path only: the GL renderer in use
+    gl: Option<String>,
 }
 
 /// The shortest time between two rendered pictures (60 a second).
@@ -505,6 +553,24 @@ struct Block([u8; 64]);
 impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::create(options, false, events)
+    }
+
+    /// Like `new`, but renders through mpv's OpenGL API in an offscreen CGL context
+    /// and hands frames over as IOSurface-backed pixel buffers (`VideoFrame::surface`)
+    /// instead of bytes. Pair with `hwdec=videotoolbox` so decoded frames stay on the GPU.
+    /// Fails, leaving nothing running, when no usable GL or mpv render context exists.
+    #[cfg(target_os = "macos")]
+    pub fn new_gl(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::create(options, true, events)
+    }
+
+    /// `Some(renderer description)` when frames come from the GL path.
+    pub fn gl_renderer(&self) -> Option<&str> {
+        self.gl.as_deref()
+    }
+
+    fn create(options: &[(&str, &str)], gl: bool, events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
@@ -534,22 +600,43 @@ impl Mpv {
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
             });
-            // render context
-            let api = CString::new("sw")?;
-            let mut params = [
-                mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
-                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-            ];
-            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
-            if rc < 0 {
-                (f.terminate_destroy)(h);
-                return Err(anyhow!("render context: {}", err_str(rc)));
-            }
-            (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
-
             let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+            // GL path: its render thread creates the GL and mpv render contexts itself
+            #[cfg(target_os = "macos")]
+            let gl_render = if gl {
+                match spawn_gl_render(handle.clone(), render.clone(), events.clone()) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        (f.terminate_destroy)(h);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let gl_render: Option<(std::thread::JoinHandle<()>, String)> = {
+                let _ = gl;
+                None
+            };
+            // render context
+            let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+            if gl_render.is_none() {
+                let api = CString::new("sw")?;
+                let mut params = [
+                    mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
+                    mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                ];
+                let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
+                if rc < 0 {
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!("render context: {}", err_str(rc)));
+                }
+                (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
+            }
+
+            let gl_desc = gl_render.as_ref().map(|(_, desc)| desc.clone());
+            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()), gl: gl_desc });
 
             // event thread
             let ev_handle = handle.clone();
@@ -612,6 +699,11 @@ impl Mpv {
                 #[cfg(windows)]
                 set_playback_awake(false);
             })?;
+            if let Some((t2, _)) = gl_render {
+                // Drop expects the event thread first
+                mpv.threads.lock().extend([t1, t2]);
+                return Ok(mpv);
+            }
 
             // render thread
             let r = render.clone();
@@ -713,7 +805,14 @@ impl Mpv {
                     } else {
                         r.presented_frames.load(Ordering::Relaxed)
                     };
-                    *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
+                    *r.frame.lock() = Some(VideoFrame {
+                        width: w,
+                        height: h,
+                        data,
+                        picture_serial,
+                        #[cfg(target_os = "macos")]
+                        surface: None,
+                    });
                     frame_cb(MpvEvent::Frame);
                 }
                 (f.rc_free)(rc_ptr.0);
@@ -855,6 +954,130 @@ impl Drop for Mpv {
             unsafe {
                 (f.terminate_destroy)(self.h.0);
             }
+        }
+    }
+}
+
+/// Spawns the GL render thread: it owns an offscreen CGL context and the mpv render
+/// context, renders each frame into an FBO, converts it to an IOSurface-backed 420f
+/// pixel buffer and hands that over. Returns once the contexts exist (or failed).
+#[cfg(target_os = "macos")]
+fn spawn_gl_render<E: Fn(MpvEvent) + Send + Sync + 'static>(
+    handle: Arc<Handle>,
+    r: Arc<RenderShared>,
+    frame_cb: Arc<E>,
+) -> Result<(std::thread::JoinHandle<()>, String)> {
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<std::result::Result<String, String>>(1);
+    let t = std::thread::Builder::new().name("mpv-render-gl".into()).spawn(move || unsafe {
+        let (_, f) = lib().unwrap();
+        let mut gl = match gl_macos::GlRenderer::new() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = init_tx.send(Err(format!("OpenGL: {e}")));
+                return;
+            }
+        };
+        let api = c"opengl";
+        let mut init = mpv_opengl_init_params { get_proc_address: Some(gl_macos::get_proc_address), get_proc_address_ctx: std::ptr::null_mut() };
+        let mut params = [
+            mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
+            mpv_render_param { kind: RP_OPENGL_INIT_PARAMS, data: &mut init as *mut _ as *mut c_void },
+            mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+        ];
+        let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
+        let rc = (f.rc_create)(&mut rctx, handle.0, params.as_mut_ptr());
+        if rc < 0 {
+            let _ = init_tx.send(Err(format!("GL render context: {}", err_str(rc))));
+            return;
+        }
+        (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&r) as *mut c_void);
+        let _ = init_tx.send(Ok(gl.description.clone()));
+        let mut warned = false;
+        loop {
+            {
+                let mut w = r.wake.lock();
+                while !*w && !r.stop.load(Ordering::Relaxed) {
+                    r.cv.wait(&mut w);
+                }
+                *w = false;
+            }
+            if r.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let flags = (f.rc_update)(rctx);
+            let forced = r.force.swap(false, Ordering::Relaxed);
+            if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+                continue;
+            }
+            // 4:2:0 needs even dimensions
+            let (tw, th) = *r.target.lock();
+            let (w, h) = ((tw.max(16) + 1) & !1, (th.max(16) + 1) & !1);
+            let t0 = std::time::Instant::now();
+            let (fbo, format) = match gl.target(w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !warned {
+                        warned = true;
+                        eprintln!("[mpv-gl] {e}");
+                    }
+                    continue;
+                }
+            };
+            let mut target = mpv_opengl_fbo { fbo: fbo as c_int, w: w as c_int, h: h as c_int, internal_format: format as c_int };
+            let mut flip: c_int = 0;
+            let mut no_block: c_int = 0;
+            let mut params = [
+                mpv_render_param { kind: RP_OPENGL_FBO, data: &mut target as *mut _ as *mut c_void },
+                mpv_render_param { kind: RP_FLIP_Y, data: &mut flip as *mut c_int as *mut c_void },
+                mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+            ];
+            let mut info = RenderFrameInfo::default();
+            let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+            let info_result = (f.rc_get_info)(rctx, param);
+            let rc = (f.rc_render)(rctx, params.as_mut_ptr());
+            if rc < 0 {
+                continue;
+            }
+            let surface = match gl.convert() {
+                Ok(s) => s,
+                Err(e) => {
+                    if !warned {
+                        warned = true;
+                        eprintln!("[mpv-gl] {e}");
+                    }
+                    continue;
+                }
+            };
+            crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+            crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+            // as on the software path: a redraw of the same picture keeps its serial
+            let new_picture = if info_result >= 0 {
+                info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+            } else {
+                flags & RENDER_UPDATE_FRAME != 0
+            };
+            let picture_serial = if new_picture {
+                r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                r.presented_frames.load(Ordering::Relaxed)
+            };
+            *r.frame.lock() = Some(VideoFrame { width: w, height: h, data: Vec::new(), picture_serial, surface: Some(surface) });
+            frame_cb(MpvEvent::Frame);
+        }
+        // the GL context is still current on this thread, as mpv requires
+        (f.rc_free)(rctx);
+        drop(gl);
+    })?;
+    match init_rx.recv() {
+        Ok(Ok(desc)) => Ok((t, desc)),
+        Ok(Err(e)) => {
+            let _ = t.join();
+            Err(anyhow!(e))
+        }
+        Err(_) => {
+            let _ = t.join();
+            Err(anyhow!("GL render thread exited"))
         }
     }
 }

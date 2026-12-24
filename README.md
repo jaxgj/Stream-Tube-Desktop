@@ -223,15 +223,19 @@ sudo dnf install mpv-libs     # Fedora
 sudo pacman -S mpv            # Arch
 ```
 
-**macOS (Apple Silicon), unofficial.** Releases may include a
-`StreamTube-<version>-macos-arm64-UNOFFICIAL.zip`. It is built from the
-[`community/macos-apple-silicon`](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/tree/community/macos-apple-silicon)
-branch, contributed by [William Wessex](https://github.com/wwessex). I don't have a
-Mac, so keeping that branch up to date and packaging it is done with the help of AI.
-It is **not tested on a real Mac by the maintainer** and isn't supported: use it at
-your own risk.
-It needs `brew install mpv`, and since it isn't notarised, macOS will warn before
-opening it.
+**macOS (Apple Silicon)**: build it from source with Xcode Command Line Tools:
+
+```sh
+brew install mpv
+./packaging/macos/build-app.sh
+open dist/macos.noindex/StreamTube-*/"Stream Tube.app"
+```
+
+Move `Stream Tube.app` to Applications. Video plays through Homebrew's libmpv
+(`brew install mpv`). The app isn't notarised, so the first launch is blocked:
+right-click the app, choose *Open*, then confirm. The macOS build is a local
+build and does not use the in-app updater; rebuild from source to update.
+Downloads above 360p need yt-dlp and FFmpeg (`brew install yt-dlp ffmpeg`).
 
 Downloads above 360p need yt-dlp and FFmpeg. The app offers to fetch both the first
 time you need them, on Windows and Linux, or get them any time from *Settings → Downloads*.
@@ -339,7 +343,7 @@ src/
 
 - YouTube sometimes answers with "Sign in to confirm you're not a bot". Signing in
   inside the app avoids it; otherwise updating yt-dlp usually fixes it.
-- Windows is the main platform, and the Linux build is less tested. There's no official macOS build, only the unofficial one under [Install](#install).
+- Windows is the main platform, and the Linux build is less tested. The macOS (Apple Silicon) build is a community port built from source; see [Install](#install).
 
 ## Contributing
 

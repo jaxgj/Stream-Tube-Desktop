@@ -1,0 +1,41 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "assets/**", "packaging/macos/**", ".github/workflows/macos.yml"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          bundle=$(bash packaging/macos/build-app.sh)
+          test "$(lipo -archs "$bundle/Contents/MacOS/streamtube")" = arm64
+          cmp LICENSE "$bundle/Contents/Resources/LICENSE"
+          codesign --verify --deep --strict --verbose=2 "$bundle"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$version-macos-arm64.zip"
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*-macos-arm64.zip
+          if-no-files-found: error
