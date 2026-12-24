@@ -2030,6 +2030,7 @@ impl AppView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let fail = |this: &WeakEntity<Self>, cx: &mut AsyncApp, msg: String| {
+                eprintln!("[login] sign-in failed: {msg}");
                 let _ = this.update(cx, |t, cx| {
                     if t.sign_in_pending(attempt) {
                         t.login.error = Some(msg);
@@ -2037,10 +2038,11 @@ impl AppView {
                     }
                 });
             };
-            let dc = match blocking(auth::start_login).await {
+                let dc = match blocking(auth::start_login).await {
                 Ok(dc) => dc,
                 Err(e) => return fail(&this, cx, crate::ui::friendly_error(&e.to_string())),
             };
+            eprintln!("[login] waiting for approval of {}", dc.user_code);
             let deadline = Instant::now() + Duration::from_secs(dc.expires_in);
             let mut interval = dc.interval.max(3);
             let started = this

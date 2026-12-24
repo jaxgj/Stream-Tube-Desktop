@@ -229,10 +229,11 @@ pub fn start_login() -> Result<DeviceCode> {
         let mut r = rand::rng();
         (0..32).map(|_| format!("{:x}", r.random_range(0..16u8))).collect()
     };
-    let (_, v) = oauth_post(
+    let (status, v) = oauth_post(
         "https://www.youtube.com/o/oauth2/device/code",
         json!({ "client_id": CLIENT_ID, "scope": SCOPE, "device_id": device_id, "device_model": "ytlr::" }),
     )?;
+    eprintln!("[login] device code HTTP {status}: {}", v.get("user_code").and_then(Value::as_str).unwrap_or("(failed)"));
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     Ok(DeviceCode {
         device_code: s("device_code").ok_or_else(|| anyhow!("no device code"))?,
@@ -272,7 +273,7 @@ impl LoginGrant {
 
 /// Step 2: poll until the user has approved the code. The grant stays inactive until accepted by the app.
 pub fn poll_login(dc: &DeviceCode) -> Result<PollResult> {
-    let (_, v) = oauth_post(
+    let (status, v) = oauth_post(
         "https://www.youtube.com/o/oauth2/token",
         json!({
             "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "code": dc.device_code,
@@ -280,6 +281,9 @@ pub fn poll_login(dc: &DeviceCode) -> Result<PollResult> {
         }),
     )?;
     if let Some(err) = v.get("error").and_then(Value::as_str) {
+        if err != "authorization_pending" {
+            eprintln!("[login] token poll HTTP {status}: {err}");
+        }
         return match err {
             "authorization_pending" => Ok(PollResult::Pending),
             "slow_down" => Ok(PollResult::SlowDown),
@@ -294,6 +298,7 @@ pub fn poll_login(dc: &DeviceCode) -> Result<PollResult> {
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| anyhow!("Sign-in failed: no refresh token"))?;
+    eprintln!("[login] approved by Google (HTTP {status})");
     let expires = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
     let expires_at = crate::api::json::now() + expires - 60;
     let account = fetch_account(access).unwrap_or_else(|_| Account { name: "YouTube account".into(), ..Default::default() });
